@@ -15,6 +15,526 @@ let appState = {
     driversEnabled: localStorage.getItem("driversEnabled") === "true", // Driver columns activation
 };
 
+const EDITABLE_TABLE_FIELDS = [
+    "timestamp",
+    "user",
+    "vrid",
+    "scac",
+    "traktor",
+    "trailer",
+    "driverName",
+    "driverLicense",
+];
+
+const editableCellState = {
+    tableEl: null,
+    selectedRows: new Set(),
+    activeCell: null,
+    anchorRow: null,
+};
+
+function getEditableTableRow(rowIndex) {
+    const table = document.getElementById("input-table");
+    if (!table) return null;
+    return table.querySelector(`tr[data-row-index="${rowIndex}"]`);
+}
+
+function getEditableCellElement(rowIndex, field) {
+    const row = getEditableTableRow(rowIndex);
+    if (!row) return null;
+    return row.querySelector(`td.editable-table-cell[data-field="${field}"]`);
+}
+
+function getEditableCellInput(rowIndex, field) {
+    const cell = getEditableCellElement(rowIndex, field);
+    return cell ? cell.querySelector("input.editable-cell") : null;
+}
+
+function clearEditableRowSelection() {
+    editableCellState.selectedRows.forEach((rowIndex) => {
+        const row = getEditableTableRow(rowIndex);
+        if (row) row.classList.remove("row-selected");
+    });
+    editableCellState.selectedRows.clear();
+    editableCellState.anchorRow = null;
+}
+
+function syncEditableRowSelectionUI() {
+    const table = document.getElementById("input-table");
+    if (!table) return;
+
+    table.querySelectorAll("tbody tr[data-row-index]").forEach((row) => {
+        row.classList.remove("row-selected");
+        const checkbox = row.querySelector(".row-select-checkbox");
+        if (checkbox) checkbox.checked = false;
+    });
+    table.querySelectorAll("td.editable-table-cell").forEach((cell) => {
+        cell.classList.remove("cell-active");
+    });
+
+    editableCellState.selectedRows.forEach((rowIndex) => {
+        const row = getEditableTableRow(rowIndex);
+        if (row) {
+            row.classList.add("row-selected");
+            const checkbox = row.querySelector(".row-select-checkbox");
+            if (checkbox) checkbox.checked = true;
+        }
+    });
+
+    if (editableCellState.activeCell) {
+        const { rowIndex, field } = editableCellState.activeCell;
+        const cell = getEditableCellElement(rowIndex, field);
+        if (cell) cell.classList.add("cell-active");
+    }
+
+    updateSelectAllCheckboxState();
+    updateRowSelectionToolbar();
+}
+
+function updateSelectAllCheckboxState() {
+    const selectAll = document.getElementById("select-all-rows");
+    if (!selectAll) return;
+
+    const total = appState.allData.length;
+    const selected = editableCellState.selectedRows.size;
+
+    selectAll.checked = total > 0 && selected === total;
+    selectAll.indeterminate = selected > 0 && selected < total;
+}
+
+function handleRowSelectChange(rowIndex, event) {
+    const checkbox = event.target;
+
+    if (event.shiftKey && editableCellState.anchorRow != null) {
+        const rowMin = Math.min(editableCellState.anchorRow, rowIndex);
+        const rowMax = Math.max(editableCellState.anchorRow, rowIndex);
+
+        for (let r = rowMin; r <= rowMax; r++) {
+            if (checkbox.checked) {
+                editableCellState.selectedRows.add(r);
+            } else {
+                editableCellState.selectedRows.delete(r);
+            }
+        }
+    } else if (checkbox.checked) {
+        editableCellState.selectedRows.add(rowIndex);
+    } else {
+        editableCellState.selectedRows.delete(rowIndex);
+    }
+
+    editableCellState.anchorRow = rowIndex;
+    syncEditableRowSelectionUI();
+}
+
+function toggleSelectAllRows(checkbox) {
+    if (checkbox.checked) {
+        appState.allData.forEach((_, index) => {
+            editableCellState.selectedRows.add(index);
+        });
+    } else {
+        editableCellState.selectedRows.clear();
+        editableCellState.anchorRow = null;
+    }
+
+    syncEditableRowSelectionUI();
+}
+
+function updateRowSelectionToolbar() {
+    const toolbar = document.getElementById("row-selection-toolbar");
+    const header = document.querySelector(".data-table-header");
+    const countEl = document.getElementById("row-selection-count");
+    if (!toolbar) return;
+
+    const count = editableCellState.selectedRows.size;
+    const hasSelection = count > 0;
+
+    toolbar.hidden = !hasSelection;
+    if (header) header.classList.toggle("has-selection", hasSelection);
+
+    if (hasSelection && countEl) {
+        countEl.textContent =
+            count === 1 ? "1 zaznaczony" : `${count} zaznaczonych`;
+    }
+}
+
+function deselectAllRows() {
+    clearEditableRowSelection();
+    editableCellState.activeCell = null;
+    syncEditableRowSelectionUI();
+}
+
+let confirmDialogState = {
+    resolve: null,
+    initialized: false,
+};
+
+function initConfirmDialog() {
+    if (confirmDialogState.initialized) return;
+
+    const overlay = document.getElementById("confirm-dialog");
+    const okBtn = document.getElementById("confirm-dialog-ok");
+    const cancelBtn = document.getElementById("confirm-dialog-cancel");
+    if (!overlay || !okBtn || !cancelBtn) return;
+
+    const finish = (result) => {
+        overlay.hidden = true;
+        if (confirmDialogState.resolve) {
+            confirmDialogState.resolve(result);
+            confirmDialogState.resolve = null;
+        }
+    };
+
+    okBtn.addEventListener("click", () => finish(true));
+    cancelBtn.addEventListener("click", () => finish(false));
+
+    overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) finish(false);
+    });
+
+    document.addEventListener("keydown", (event) => {
+        if (overlay.hidden) return;
+        if (event.key === "Escape") {
+            event.preventDefault();
+            finish(false);
+        }
+    });
+
+    confirmDialogState.initialized = true;
+}
+
+function showConfirm(options = {}) {
+    initConfirmDialog();
+
+    const overlay = document.getElementById("confirm-dialog");
+    const titleEl = document.getElementById("confirm-dialog-title");
+    const messageEl = document.getElementById("confirm-dialog-message");
+    const iconEl = document.getElementById("confirm-dialog-icon");
+    const okBtn = document.getElementById("confirm-dialog-ok");
+    const cancelBtn = document.getElementById("confirm-dialog-cancel");
+
+    if (!overlay || !titleEl || !messageEl || !okBtn || !cancelBtn) {
+        return Promise.resolve(false);
+    }
+
+    const {
+        title = "Potwierdzenie",
+        message = "Czy na pewno chcesz kontynuować?",
+        confirmText = "Potwierdź",
+        cancelText = "Anuluj",
+        variant = "default",
+    } = options;
+
+    titleEl.textContent = title;
+    messageEl.textContent = message;
+    okBtn.textContent = confirmText;
+    cancelBtn.textContent = cancelText;
+
+    if (iconEl) {
+        iconEl.classList.toggle("confirm-icon-danger", variant === "danger");
+        iconEl.innerHTML =
+            variant === "danger"
+                ? '<i class="fas fa-trash-alt"></i>'
+                : '<i class="fas fa-exclamation-triangle"></i>';
+    }
+
+    okBtn.classList.toggle("confirm-btn-danger", variant === "danger");
+
+    overlay.hidden = false;
+    cancelBtn.focus();
+
+    return new Promise((resolve) => {
+        confirmDialogState.resolve = resolve;
+    });
+}
+
+async function deleteSelectedRows() {
+    if (editableCellState.selectedRows.size === 0) return;
+
+    const count = editableCellState.selectedRows.size;
+    const confirmed = await showConfirm({
+        title: "Usuń wiersze",
+        message: `Czy na pewno usunąć ${count} zaznaczonych wierszy? Tej operacji nie można cofnąć.`,
+        confirmText: "Usuń",
+        cancelText: "Anuluj",
+        variant: "danger",
+    });
+    if (!confirmed) return;
+
+    const indices = [...editableCellState.selectedRows].sort((a, b) => b - a);
+    indices.forEach((index) => {
+        appState.allData.splice(index, 1);
+    });
+
+    clearEditableRowSelection();
+    editableCellState.activeCell = null;
+    populateInputTable();
+    updateRawDataFromTable();
+    appState.categorizedData = categorizeData(appState.allData);
+    updateCategoriesTiles();
+    updateChart();
+    updateEntryStats();
+    showToast(`Usunięto ${count} wierszy`, "info");
+}
+
+function duplicateSelectedRows() {
+    if (editableCellState.selectedRows.size === 0) return;
+
+    const indices = [...editableCellState.selectedRows].sort((a, b) => a - b);
+    let offset = 0;
+
+    indices.forEach((index) => {
+        const sourceIndex = index + offset;
+        const originalRow = appState.allData[sourceIndex];
+        if (!originalRow) return;
+
+        appState.allData.splice(sourceIndex + 1, 0, {
+            id: generateId(),
+            timestamp: originalRow.timestamp,
+            user: originalRow.user,
+            vrid: originalRow.vrid,
+            scac: originalRow.scac,
+            traktor: originalRow.traktor,
+            trailer: originalRow.trailer,
+            driverName: originalRow.driverName,
+            driverLicense: originalRow.driverLicense,
+        });
+        offset += 1;
+    });
+
+    clearEditableRowSelection();
+    editableCellState.activeCell = null;
+    populateInputTable();
+    updateRawDataFromTable();
+    appState.categorizedData = categorizeData(appState.allData);
+    updateCategoriesTiles();
+    updateChart();
+    updateEntryStats();
+    showToast(`Zduplikowano ${indices.length} wierszy`, "success");
+}
+
+function focusEditableCell(rowIndex, field, selectAll = true) {
+    const input = getEditableCellInput(rowIndex, field);
+    if (!input || input.readOnly) return;
+
+    editableCellState.activeCell = { rowIndex, field };
+    syncEditableRowSelectionUI();
+    input.focus();
+    if (selectAll) {
+        input.select();
+    }
+}
+
+function moveEditableCell(rowIndex, field, rowDelta, colDelta) {
+    let r = rowIndex;
+    let c = EDITABLE_TABLE_FIELDS.indexOf(field);
+    if (c === -1) return;
+
+    const maxSteps = Math.max(appState.allData.length * EDITABLE_TABLE_FIELDS.length, 1);
+
+    for (let step = 0; step < maxSteps; step++) {
+        r += rowDelta;
+        c += colDelta;
+
+        if (c >= EDITABLE_TABLE_FIELDS.length) {
+            c = 0;
+            r += 1;
+        } else if (c < 0) {
+            c = EDITABLE_TABLE_FIELDS.length - 1;
+            r -= 1;
+        }
+
+        if (r < 0 || r >= appState.allData.length) return;
+
+        const nextField = EDITABLE_TABLE_FIELDS[c];
+        const input = getEditableCellInput(r, nextField);
+        if (input && !input.readOnly) {
+            focusEditableCell(r, nextField);
+            return;
+        }
+    }
+}
+
+function copySelectedEditableCells() {
+    const rowsToCopy =
+        editableCellState.selectedRows.size > 0
+            ? [...editableCellState.selectedRows].sort((a, b) => a - b)
+            : editableCellState.activeCell
+                ? [editableCellState.activeCell.rowIndex]
+                : [];
+
+    if (rowsToCopy.length === 0) return;
+
+    const text = rowsToCopy
+        .map((rowIndex) =>
+            EDITABLE_TABLE_FIELDS.map((field) => {
+                const input = getEditableCellInput(rowIndex, field);
+                return input ? input.value : appState.allData[rowIndex]?.[field] || "";
+            }).join("\t")
+        )
+        .join("\n");
+
+    navigator.clipboard.writeText(text).catch(() => { });
+    showToast(`Skopiowano ${rowsToCopy.length} wierszy`, "info");
+}
+
+function pasteIntoEditableCells(text) {
+    const start = editableCellState.activeCell;
+    if (!start) return;
+
+    const rows = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    const startCol = EDITABLE_TABLE_FIELDS.indexOf(start.field);
+
+    rows.forEach((rowText, rowOffset) => {
+        if (!rowText && rowOffset === rows.length - 1) return;
+
+        const values = rowText.split("\t");
+        values.forEach((value, colOffset) => {
+            const targetRow = start.rowIndex + rowOffset;
+            const targetField = EDITABLE_TABLE_FIELDS[startCol + colOffset];
+            if (targetRow >= appState.allData.length || !targetField) return;
+
+            updateRowData(targetRow, targetField, value.trim(), { skipTableRebuild: true });
+            const input = getEditableCellInput(targetRow, targetField);
+            if (input) input.value = value.trim();
+        });
+    });
+
+    populateInputTable();
+    focusEditableCell(start.rowIndex, start.field, false);
+    showToast("Wklejono dane do tabeli", "success");
+}
+
+function clearSelectedEditableCells() {
+    if (editableCellState.selectedRows.size === 0) return;
+
+    editableCellState.selectedRows.forEach((rowIndex) => {
+        EDITABLE_TABLE_FIELDS.forEach((field) => {
+            updateRowData(rowIndex, field, "", { skipTableRebuild: true });
+        });
+    });
+
+    populateInputTable();
+    updateRawDataFromTable();
+    appState.categorizedData = categorizeData(appState.allData);
+    updateCategoriesTiles();
+    updateChart();
+    updateEntryStats();
+    showToast("Wyczyszczono zaznaczone wiersze", "info");
+}
+
+function handleEditableTableFocusIn(event) {
+    const input = event.target.closest("input.editable-cell");
+    if (!input) return;
+
+    const row = input.closest("tr[data-row-index]");
+    if (!row) return;
+
+    const rowIndex = Number(row.dataset.rowIndex);
+    const field = input.dataset.field;
+    if (field == null) return;
+
+    editableCellState.activeCell = { rowIndex, field };
+    syncEditableRowSelectionUI();
+}
+
+function handleEditableTableKeyDown(event) {
+    const input = event.target.closest("input.editable-cell");
+    const isInput = Boolean(input);
+    const active = editableCellState.activeCell;
+
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c") {
+        if (isInput || editableCellState.selectedRows.size > 0) {
+            event.preventDefault();
+            copySelectedEditableCells();
+        }
+        return;
+    }
+
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v") {
+        if (isInput || active) {
+            event.preventDefault();
+            navigator.clipboard.readText()
+                .then(pasteIntoEditableCells)
+                .catch(() => showToast("Nie udało się wkleić ze schowka", "error"));
+        }
+        return;
+    }
+
+    if (event.key === "Delete" || event.key === "Backspace") {
+        if (!isInput && editableCellState.selectedRows.size > 0) {
+            event.preventDefault();
+            clearSelectedEditableCells();
+        }
+        return;
+    }
+
+    if (event.key === "Escape") {
+        clearEditableRowSelection();
+        syncEditableRowSelectionUI();
+        if (isInput) input.blur();
+        return;
+    }
+
+    if (!active) return;
+
+    const { rowIndex, field } = active;
+    const navigationKeys = {
+        ArrowUp: [-1, 0],
+        ArrowDown: [1, 0],
+        Enter: [1, 0],
+        ArrowLeft: [0, -1],
+        ArrowRight: [0, 1],
+        Tab: [0, event.shiftKey ? -1 : 1],
+    };
+
+    if (!(event.key in navigationKeys)) return;
+
+    if (isInput) {
+        const atStart = input.selectionStart === 0 && input.selectionEnd === 0;
+        const atEnd =
+            input.selectionStart === input.value.length &&
+            input.selectionEnd === input.value.length;
+
+        if (event.key === "ArrowLeft" && !atStart) return;
+        if (event.key === "ArrowRight" && !atEnd) return;
+        if (event.key === "ArrowUp" && !atStart) return;
+        if (event.key === "ArrowDown" && !atEnd) return;
+        if (event.key === "Tab" && input.selectionStart !== input.selectionEnd) return;
+    }
+
+    if (event.key === "Tab" || event.key === "Enter") {
+        event.preventDefault();
+    }
+
+    const [rowDelta, colDelta] = navigationKeys[event.key];
+    moveEditableCell(rowIndex, field, rowDelta, colDelta);
+}
+
+function handleEditableTableDoubleClick(event) {
+    const cell = event.target.closest("td.editable-table-cell");
+    if (!cell) return;
+
+    const row = cell.closest("tr[data-row-index]");
+    if (!row) return;
+
+    const rowIndex = Number(row.dataset.rowIndex);
+    const field = cell.dataset.field;
+    if (!field) return;
+
+    focusEditableCell(rowIndex, field, false);
+}
+
+function initEditableTableInteractions() {
+    const table = document.getElementById("input-table");
+    if (!table || table === editableCellState.tableEl) return;
+
+    editableCellState.tableEl = table;
+    table.addEventListener("dblclick", handleEditableTableDoubleClick);
+    table.addEventListener("focusin", handleEditableTableFocusIn);
+    table.addEventListener("keydown", handleEditableTableKeyDown);
+}
+initEditableTableInteractions.docClickBound = false;
+
 // Driver columns management
 function toggleDriverColumns(enable) {
     appState.driversEnabled = enable;
@@ -159,6 +679,63 @@ function categorizeData(data) {
     return categorized;
 }
 
+function createRowKey(row) {
+    return `${row.timestamp}-${row.user}-${row.vrid}-${row.scac}-${row.traktor}-${row.trailer}`;
+}
+
+function isValidWjazdRow(row) {
+    const vrid = (row.vrid || "").trim();
+    const scac = (row.scac || "").trim();
+    return vrid !== "" || scac !== "";
+}
+
+function getUniqueWjazdyRows(data) {
+    const seen = new Set();
+    const rows = [];
+
+    data.forEach((row) => {
+        if (!isValidWjazdRow(row)) return;
+
+        const key = createRowKey(row);
+        if (seen.has(key)) return;
+
+        seen.add(key);
+        rows.push(row);
+    });
+
+    return rows;
+}
+
+function getUniqueWjazdyStats(data) {
+    const seen = new Set();
+    let uniqueCount = 0;
+    let excludedInvalid = 0;
+    let duplicates = 0;
+
+    data.forEach((row) => {
+        if (!isValidWjazdRow(row)) {
+            excludedInvalid++;
+            return;
+        }
+
+        const key = createRowKey(row);
+        if (seen.has(key)) {
+            duplicates++;
+            return;
+        }
+
+        seen.add(key);
+        uniqueCount++;
+    });
+
+    return {
+        uniqueCount,
+        totalRecords: data.length,
+        excludedInvalid,
+        duplicates,
+    };
+}
+
 // CSV Download functionality
 function downloadCSV(data, filename) {
     let headers = ["timestamp", "user", "vrid", "scac", "traktor", "trailer"];
@@ -268,13 +845,10 @@ function compareBuffers(id1, id2) {
     const data1 = buffer1.originalData;
     const data2 = buffer2.originalData;
 
-    const createKey = (row) =>
-        `${row.timestamp}-${row.user}-${row.vrid}-${row.scac}-${row.traktor}-${row.trailer}`;
-
-    const set1 = new Set(data1.map(createKey));
-    const set2 = new Set(data2.map(createKey));
-    const map1 = new Map(data1.map((row) => [createKey(row), row]));
-    const map2 = new Map(data2.map((row) => [createKey(row), row]));
+    const set1 = new Set(data1.map(createRowKey));
+    const set2 = new Set(data2.map(createRowKey));
+    const map1 = new Map(data1.map((row) => [createRowKey(row), row]));
+    const map2 = new Map(data2.map((row) => [createRowKey(row), row]));
 
     const common = [];
     set1.forEach((key) => {
@@ -390,6 +964,30 @@ function animateCounter(element, targetValue, duration = 3000) {
 }
 
 // UI Updates
+function showUniqueWjazdyModal() {
+    const rows = getUniqueWjazdyRows(appState.allData);
+    showModal(`Unikalne wjazdy (${rows.length})`, rows);
+}
+
+function updateEntryStats() {
+    const stats = getUniqueWjazdyStats(appState.allData);
+    const countEl = document.getElementById("unique-wjazdy-count");
+    const detailEl = document.getElementById("unique-wjazdy-detail");
+
+    if (countEl) {
+        countEl.textContent = stats.uniqueCount;
+    }
+
+    if (detailEl) {
+        const skipped = stats.excludedInvalid + stats.duplicates;
+        const base = stats.totalRecords > 0 ? `z ${stats.totalRecords} rekordów` : "brak danych";
+
+        detailEl.textContent = skipped > 0
+            ? `${base} · pominięto ${skipped} (${stats.excludedInvalid} bez VRID i SCAC, ${stats.duplicates} duplikatów)`
+            : `${base} · wszystkie unikalne (VRID, SCAC lub oba)`;
+    }
+}
+
 function updateCategoriesTiles() {
     const panel = document.getElementById("categories-panel");
     const { ib, ob, atseu, other } = appState.categorizedData;
@@ -475,6 +1073,8 @@ function updateCategoriesTiles() {
             }, index * 100);
         });
     }, 50);
+
+    updateEntryStats();
 }
 
 function updateBuffersTable() {
@@ -900,22 +1500,50 @@ function renderInputPanel() {
                                     <i class="fas fa-code"></i>
                                 </button>
                             </div>
-            </div>
-            <div class="panel-content-flex-grow">
-                <div class="data-table-wrapper">
-                    <div class="data-table-header">
-                        <h6>CSV Data <span class="count-badge" id="input-table-count">${appState.allData.length}</span></h6>
-                        <div class="panel-content-data-header-controls">
-                            <input type="text" placeholder="Filter..." id="input-table-filter" onkeyup="filterInputTable()">
-                            <button onclick="addNewRow()" class="editor-btn" title="Add new row">
-                                <i class="fas fa-plus"></i>
-                            </button>
+                        </div>
+                        <div class="panel-content-flex-grow">
+                            <div class="data-table-wrapper">
+                                <div class="data-table-header">
+                                    <h6>CSV Data <span class="count-badge" id="input-table-count">${appState.allData.length}</span></h6>
+                                    <div class="data-table-header-right">
+                                    <div id="row-selection-toolbar" class="row-selection-toolbar" hidden>
+                                            <span id="row-selection-count" class="row-selection-count">0 zaznaczonych</span>
+                                            <div class="row-selection-actions">
+                                                <button type="button" class="selection-toolbar-btn" onclick="copySelectedEditableCells()" title="Kopiuj zaznaczone wiersze">
+                                                    <i class="fas fa-copy"></i>
+                                                </button>
+                                                <button type="button" class="selection-toolbar-btn" onclick="duplicateSelectedRows()" title="Duplikuj zaznaczone wiersze">
+                                                    <i class="fas fa-clone"></i>
+                                                </button>
+                                                <button type="button" class="selection-toolbar-btn" onclick="clearSelectedEditableCells()" title="Wyczyść pola w zaznaczonych wierszach">
+                                                    <i class="fas fa-eraser"></i>
+                                                </button>
+                                                <button type="button" class="selection-toolbar-btn selection-toolbar-btn-danger" onclick="deleteSelectedRows()" title="Usuń zaznaczone wiersze">
+                                                    <i class="fas fa-trash"></i>
+                                                </button>
+                                                <button type="button" class="selection-toolbar-btn selection-toolbar-btn-ghost" onclick="deselectAllRows()" title="Odznacz wszystko">
+                                                    <i class="fas fa-times"></i>
+                                                </button>
+                                            </div>
+                                        </div>
+                            <div id="input-table-default-controls" class="panel-content-data-header-controls">
+                                <input type="text" placeholder="Filter..." id="input-table-filter" onkeyup="filterInputTable()">
+                                <span class="editable-table-hint" title="Checkbox = zaznacz wiersz · Shift+klik = zakres · Strzałki/Tab/Enter = nawigacja · Ctrl+C/V = kopiuj/wklej">
+                                    <i class="fas fa-mouse-pointer"></i>
+                                </span>
+                                <button onclick="addNewRow()" class="editor-btn" title="Add new row">
+                                    <i class="fas fa-plus"></i>
+                                </button>
+                            </div>
                         </div>
                     </div>
                     <div class="table-container" style="position: relative;">
                         <table class="editable-table" id="input-table">
                             <thead>
                                 <tr>
+                                    <th class="editable-table-select-col" style="position: sticky; top: 0; z-index: 9;">
+                                        <input type="checkbox" id="select-all-rows" class="row-select-checkbox" title="Zaznacz wszystkie" onchange="toggleSelectAllRows(this)">
+                                    </th>
                                     <th style="position: sticky; top: 0; z-index: 9;">Timestamp</th>
                                     <th style="position: sticky; top: 0; z-index: 9;">User</th>
                                     <th style="position: sticky; top: 0; z-index: 9;">VRID</th>
@@ -947,17 +1575,23 @@ function populateInputTable() {
     const tbody = document.getElementById("input-table-tbody");
     if (!tbody) return;
 
+    clearEditableRowSelection();
+    editableCellState.tableEl = null;
+
     tbody.innerHTML = appState.allData.map((row, index) => `
         <tr data-row-index="${index}">
-            <td><input type="text" class="editable-cell" value="${row.timestamp || ''}" onchange="updateRowData(${index}, 'timestamp', this.value)" onfocus="this.select()"></td>
-            <td><input type="text" class="editable-cell" value="${row.user || ''}" onchange="updateRowData(${index}, 'user', this.value)" onfocus="this.select()"></td>
-            <td><input type="text" class="editable-cell vrid-input" value="${row.vrid || ''}" onchange="updateRowData(${index}, 'vrid', this.value)" onfocus="this.select()"></td>
-            <td><input type="text" class="editable-cell" value="${row.scac || ''}" onchange="updateRowData(${index}, 'scac', this.value)" onfocus="this.select()"></td>
-            <td><input type="text" class="editable-cell" value="${row.traktor || ''}" onchange="updateRowData(${index}, 'traktor', this.value)" onfocus="this.select()"></td>
-            <td><input type="text" class="editable-cell trailer-input" value="${row.trailer || ''}" onchange="updateRowData(${index}, 'trailer', this.value)" onfocus="this.select()"></td>
-            <td class="driver-column"><input type="text" class="editable-cell driver-name-input" value="${row.driverName || ''}" onchange="updateRowData(${index}, 'driverName', this.value)" onfocus="this.select()" placeholder="Select driver..."></td>
-            <td class="driver-column"><input type="text" class="editable-cell driver-license-input" value="${row.driverLicense || ''}" onchange="updateRowData(${index}, 'driverLicense', this.value)" onfocus="this.select()" readonly title="License is auto-filled when driver is selected"></td>
-            <td>
+            <td class="editable-table-select-col">
+                <input type="checkbox" class="row-select-checkbox" data-row-index="${index}" title="Zaznacz wiersz (Shift+klik = zakres)" onchange="handleRowSelectChange(${index}, event)">
+            </td>
+            <td class="editable-table-cell" data-field="timestamp"><input type="text" class="editable-cell" data-field="timestamp" data-row-index="${index}" value="${row.timestamp || ''}" onchange="updateRowData(${index}, 'timestamp', this.value)" oninput="markEditableCellModified(${index}, 'timestamp')"></td>
+            <td class="editable-table-cell" data-field="user"><input type="text" class="editable-cell" data-field="user" data-row-index="${index}" value="${row.user || ''}" onchange="updateRowData(${index}, 'user', this.value)" oninput="markEditableCellModified(${index}, 'user')"></td>
+            <td class="editable-table-cell" data-field="vrid"><input type="text" class="editable-cell vrid-input" data-field="vrid" data-row-index="${index}" value="${row.vrid || ''}" onchange="updateRowData(${index}, 'vrid', this.value)" oninput="markEditableCellModified(${index}, 'vrid')"></td>
+            <td class="editable-table-cell" data-field="scac"><input type="text" class="editable-cell" data-field="scac" data-row-index="${index}" value="${row.scac || ''}" onchange="updateRowData(${index}, 'scac', this.value)" oninput="markEditableCellModified(${index}, 'scac')"></td>
+            <td class="editable-table-cell" data-field="traktor"><input type="text" class="editable-cell" data-field="traktor" data-row-index="${index}" value="${row.traktor || ''}" onchange="updateRowData(${index}, 'traktor', this.value)" oninput="markEditableCellModified(${index}, 'traktor')"></td>
+            <td class="editable-table-cell" data-field="trailer"><input type="text" class="editable-cell trailer-input" data-field="trailer" data-row-index="${index}" value="${row.trailer || ''}" onchange="updateRowData(${index}, 'trailer', this.value)" oninput="markEditableCellModified(${index}, 'trailer')"></td>
+            <td class="editable-table-cell driver-column" data-field="driverName"><input type="text" class="editable-cell driver-name-input" data-field="driverName" data-row-index="${index}" value="${row.driverName || ''}" onchange="updateRowData(${index}, 'driverName', this.value)" oninput="markEditableCellModified(${index}, 'driverName')" placeholder="Select driver..."></td>
+            <td class="editable-table-cell driver-column" data-field="driverLicense"><input type="text" class="editable-cell driver-license-input" data-field="driverLicense" data-row-index="${index}" value="${row.driverLicense || ''}" onchange="updateRowData(${index}, 'driverLicense', this.value)" oninput="markEditableCellModified(${index}, 'driverLicense')" readonly title="License is auto-filled when driver is selected"></td>
+            <td class="editable-table-actions">
                 <div class="row-actions">
                     <button class="row-action-btn duplicate" onclick="duplicateRow(${index})" title="Duplicate row">
                         <i class="fas fa-copy"></i>
@@ -970,14 +1604,22 @@ function populateInputTable() {
         </tr>
     `).join("");
 
-    // Update count badge
+    initEditableTableInteractions();
+
     const countBadge = document.getElementById("input-table-count");
     if (countBadge) {
         countBadge.textContent = appState.allData.length;
     }
+
+    updateRowSelectionToolbar();
 }
 
-function updateRowData(index, field, value) {
+function markEditableCellModified(rowIndex, field) {
+    const cell = getEditableCellElement(rowIndex, field);
+    if (cell) cell.classList.add("cell-modified");
+}
+
+function updateRowData(index, field, value, options = {}) {
     if (appState.allData[index]) {
         appState.allData[index][field] = value;
 
@@ -1005,6 +1647,7 @@ function updateRowData(index, field, value) {
         // Update other views
         updateCategoriesTiles();
         updateChart();
+        updateEntryStats();
     }
 }
 
@@ -1297,6 +1940,13 @@ function renderDashboardView() {
                                 <i class="fas fa-chart-bar"></i> User Activity
                             </button>
                         </div>
+                        <div class="entry-stats-bar" id="entry-stats-bar">
+                            <div class="entry-stat-item entry-stat-wjazdy" onclick="showUniqueWjazdyModal()" title="Pokaż listę unikalnych wjazdów">
+                                <span class="entry-stat-label"><i class="fas fa-sign-in-alt"></i>Wjazdy</span>
+                                <span class="entry-stat-value" id="unique-wjazdy-count">0</span>
+                                <span class="entry-stat-detail" id="unique-wjazdy-detail">bez duplikatów</span>
+                            </div>
+                        </div>
                         <div class="chart-container panel-content-flex-grow">
                             <canvas id="main-chart"></canvas>
                         </div>
@@ -1306,7 +1956,7 @@ function renderDashboardView() {
                 <!-- Buffers & Management Panel -->
                 <div class="panel panel-grid-1-3">
                     <div class="panel-header">DATA BUFFERS // MANAGEMENT</div>
-                    <div class="panel-content">
+                    <div class="panel-content panel-content-table">
                         <div id="buffers-content">
                             <!-- Control Panel -->
                             <div class="buffer-control-panel">
@@ -1465,7 +2115,7 @@ function renderCategorizedView() {
                 <!-- IB Panel -->
                 <div class="panel panel-grid-1-1">
                     <div class="panel-header">CATEGORIZED DATA // <span style="color: rgb(var(--rgb-orange));">IB (0994)</span></div>
-                    <div class="panel-content">
+                    <div class="panel-content panel-content-table">
                         <div class="data-table-wrapper">
                             <div class="data-table-header">
                                 <h6>IB (0994) <span class="count-badge">${appState.categorizedData.ib.length}</span></h6>
@@ -1497,7 +2147,7 @@ function renderCategorizedView() {
                 <!-- OB Panel -->
                 <div class="panel panel-grid-3-1">
                     <div class="panel-header">CATEGORIZED DATA // <span style="color: rgb(var(--rgb-green));">OB (Other VRID)</span></div>
-                    <div class="panel-content">
+                    <div class="panel-content panel-content-table">
                         <div class="data-table-wrapper">
                             <div class="data-table-header">
                                 <h6>OB (Other VRID) <span class="count-badge">${appState.categorizedData.ob.length}</span></h6>
@@ -1529,7 +2179,7 @@ function renderCategorizedView() {
                 <!-- ATSEU Panel -->
                 <div class="panel panel-grid-1-3">
                     <div class="panel-header">CATEGORIZED DATA // <span style="color: rgb(var(--rgb-blue));">ATSEU (VS/VI-ES)</span></div>
-                    <div class="panel-content">
+                    <div class="panel-content panel-content-table">
                         <div class="data-table-wrapper">
                             <div class="data-table-header">
                                 <h6>ATSEU (VS/VI) <span class="count-badge">${appState.categorizedData.atseu.length}</span></h6>
@@ -1561,7 +2211,7 @@ function renderCategorizedView() {
                 <!-- Other Panel -->
                 <div class="panel panel-grid-3-3">
                     <div class="panel-header">CATEGORIZED DATA // <span style="color: rgb(var(--rgb-red));">OTHER (No VRID)</span></div>
-                    <div class="panel-content">
+                    <div class="panel-content panel-content-table">
                         <div class="data-table-wrapper">
                             <div class="data-table-header">
                                 <h6>OTHER (No VRID) <span class="count-badge">${appState.categorizedData.other.length}</span></h6>
@@ -2843,14 +3493,22 @@ function clearAllBuffersConfirm() {
         return;
     }
 
-    if (confirm(`Are you sure you want to delete all ${buffers.length} buffers? This action cannot be undone.`)) {
+    showConfirm({
+        title: "Wyczyść bufory",
+        message: `Czy na pewno usunąć wszystkie bufory (${buffers.length})? Tej operacji nie można cofnąć.`,
+        confirmText: "Usuń wszystkie",
+        cancelText: "Anuluj",
+        variant: "danger",
+    }).then((confirmed) => {
+        if (!confirmed) return;
+
         clearAllBuffers();
         updateBuffersTable();
         showToast(`Cleared ${buffers.length} buffers`, "success");
         if (typeof sendSuccessNotification === 'function') {
             sendSuccessNotification(`All buffers cleared (${buffers.length} buffers deleted)`);
         }
-    }
+    });
 }
 
 function exportAllBuffers() {
